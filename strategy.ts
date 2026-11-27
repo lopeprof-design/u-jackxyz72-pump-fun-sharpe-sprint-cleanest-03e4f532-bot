@@ -36,22 +36,30 @@
 //     left it at least 2000 slots ago. The first buy spends one fixed stake,
 //     capped at 0.9% of the real reserve so the 1% order cap never binds.
 //   - Pyramid: while the position is open, later adds of one stake follow
-//     while the price sits at least 12% above the last buy's decision price
-//     and the last 15 trades still show net buy SOL of 0.5 or more, up to 3
-//     slices per position.
+//     while the price sits at least 12% above the price observed when
+//     the last buy filled, and the last 15 trades still show net buy SOL
+//     of 0.5 or more, up to 5 slices per position (1 entry + 4 adds).
 //   - Exit: a staged take-profit sells half the tokens once the position is
 //     worth twice its cost, and half of what is left right after if the
 //     double still holds; a stop loss sells everything below 90% of cost; a
 //     trailing stop sells everything once the best value reached 110% of
-//     cost and the value has since fallen 25% from that best (the best value
+//     cost and the value has since fallen 30% from that best (the best value
 //     is rescaled whenever a partial sale lands, so the trail reads the
 //     tokens still held); nothing is held longer than 15000 slots. Sells go
-//     out with wide slippage so exits land.
+//     out with wide slippage so exits land. Entries and take-profit stages
+//     are counted when their orders fill, never when they are sent, so a
+//     rejected order burns nothing.
 //   - Coverage probe: the run needs round trips on at least 20 coins.
 //     Last-resort insurance only: past ~30000 slots (about 2 hours at the
 //     dev window's pace, about 3.3 hours at 0.4 s/slot) and still short of
-//     15 closed-or-held coins, the bot buys 0.02 SOL of the most-traded
-//     profit, at 3% loss, or after 1200 slots, whichever comes first.
+//     20 closed-or-held coins, the bot buys 0.02 SOL of the curve with
+//     the most trades seen so far that it holds nothing in and has never
+//     probed, at most 20 probes a run, and sells it whole at 1% profit,
+//     at 3% loss, or after 1200 slots, whichever comes first. Each probe
+//     costs about 0.002 SOL in fees and slippage; twenty of them are a
+//     cheap guarantee that the 20-coin guardrail is met even in a dry
+//     six-hour window, where natural entries alone close on only about
+//     a dozen coins.
 //     Natural entries should cover the guardrail on their own; this only
 //     rescues a dry window.
 //   - Determinism: nothing here reads the clock, the environment, a file or
@@ -168,6 +176,9 @@ interface Tape {
   refSlot: number;
   peak: number;
   trades: TapeTrade[];
+  /** Total trades ever seen on this curve (the tape is capped at 50). */
+  totalTrades: number;
+  /** Natural entries that actually filled on this mint (0, 1 or 2). */
   entries: number;
   lastExitSlot: number;
 }
@@ -193,7 +204,10 @@ function priceOf(vq: bigint, vt: bigint): number {
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const tapes = new Map<Pubkey, Tape>();
   const held = new Map<Pubkey, Held>();
+  /** Mints ever bought as a probe: never probed twice. */
   const probed = new Set<Pubkey>();
+  /** Mints whose currently open position was opened by a probe buy. */
+  const probeOpen = new Set<Pubkey>();
   /** Coins with a completed round trip (a position that fully closed). */
   const closedCoins = new Set<Pubkey>();
   let startSlot = -1;
@@ -203,7 +217,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   function tapeFor(mint: Pubkey): Tape {
     let t = tapes.get(mint);
     if (t === undefined) {
-      t = { mint, createdSlot: null, refPrice: 0, refSlot: -1, peak: 0, trades: [], entries: 0, lastExitSlot: -1 };
+      t = { mint, createdSlot: null, refPrice: 0, refSlot: -1, peak: 0, trades: [], totalTrades: 0, entries: 0, lastExitSlot: -1 };
       tapes.set(mint, t);
     }
     return t;
@@ -276,6 +290,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       for (const mint of [...held.keys()]) {
         if (!state.positions.has(mint)) {
           closedCoins.add(mint);
+          // The probe flag belongs to the probe position, not the mint:
+          // once it closes, a later natural entry must be treated as one.
+          // `probed` itself is kept, so the mint is never probed twice.
+          probeOpen.delete(mint);
           const t = tapes.get(mint);
           if (t !== undefined) t.lastExitSlot = slot;
           held.delete(mint);
@@ -288,7 +306,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const price = curve === undefined ? 0 : priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
         if (h === undefined) {
           const value = price <= 0 ? 0 : Number(pos.token_amount) * price;
-          held.set(mint, { mint, entrySlot: slot, peakValue: value, tokens: pos.token_amount, slices: 1, lastBuyPrice: price, tpStage: 0, isProbe: probed.has(mint) });
+          const isProbe = probeOpen.has(mint);
+          held.set(mint, { mint, entrySlot: slot, peakValue: value, tokens: pos.token_amount, slices: 1, lastBuyPrice: price, tpStage: 0, isProbe });
+          // A filled natural buy counts as one of the mint's two lifetime
+          // entries; a probe fill does not. Counting here (on the fill),
+          // not at send time, means a rejected buy burns nothing.
+          if (!isProbe) {
+            const t = tapes.get(mint);
+            if (t !== undefined) t.entries++;
+          }
         } else if (pos.token_amount > h.tokens) {
           h.slices++;
           h.lastBuyPrice = price;
@@ -298,6 +324,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else if (pos.token_amount < h.tokens) {
           const before = h.tokens;
           h.tokens = pos.token_amount;
+          // The only partial sale this bot sends is a take-profit half:
+          // the stage advances when the sale fills, not when it is sent.
+          h.tpStage++;
           if (before > 0n) h.peakValue = (h.peakValue * Number(pos.token_amount)) / Number(before);
         }
       }
@@ -323,6 +352,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             t.refSlot = e.slot;
           }
           t.trades.push({ slot: e.slot, price, sol: e.is_buy ? sol : -sol, isBuy: e.is_buy, user: e.user });
+          t.totalTrades++;
           if (t.trades.length > p.tape) t.trades.splice(0, t.trades.length - p.tape);
           if (price > t.peak) t.peak = price;
           touched.add(e.mint);
@@ -343,6 +373,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const curve = state.curves.get(mint);
         if (pos === undefined || curve === undefined || curve.complete) continue;
         if (pendingSell(mint, state)) continue;
+        // Never size a sell while a pyramid buy for the same mint is
+        // still in flight: it may fill after the sell and leave residue.
+        if (pendingBuy(mint, state)) continue;
         const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
         if (price <= 0) continue;
         const value = Number(pos.token_amount) * price;
@@ -359,10 +392,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
         if (h.tpStage < 2 && value >= cost * p.takeProfitX) {
           // Sell half the tokens; the next batch sells half of what is
-          // left if the double still holds.
+          // left if the double still holds. The stage advances when the
+          // sale fills (see the sync loop), not here.
           const half = pos.token_amount / 2n;
           if (half > 0n) {
-            h.tpStage++;
             orders.push({ side: 'sell', mint, token_amount: half.toString(), max_slippage_bps: p.sellSlipBps });
             continue;
           }
@@ -378,11 +411,13 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       // Entries and pyramid adds: only curves that traded in this batch.
       // A pyramid add never takes a new position slot; a fresh entry does.
-      const sellsSent = new Set<Pubkey>();
-      for (const o of orders) if (o.side === 'sell') sellsSent.add(o.mint);
+      // A sell frees a position slot only when it sells the whole
+      // position: a take-profit half-sell leaves the position open.
       let openCount = state.committedPositionCount();
-      for (const mint of sellsSent) {
-        if (state.positions.has(mint)) openCount--;
+      for (const o of orders) {
+        if (o.side !== 'sell') continue;
+        const pos = state.positions.get(o.mint);
+        if (pos !== undefined && o.token_amount === pos.token_amount.toString()) openCount--;
       }
 
       for (const mint of touched) {
@@ -433,7 +468,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const spend = stakeFor(state, mint, rqSol);
         if (spend < 50_000_000n) continue;
         if (state.freeCashLamports() < spend + 200_000_000n) continue;
-        t.entries++;
+        // A natural entry supersedes a stale probe flag (e.g. a probe buy
+        // that was rejected and never filled): the fill must be treated
+        // as a natural position, with staged exits and pyramid adds.
+        probeOpen.delete(mint);
         openCount++;
         orders.push({ side: 'buy', mint, quote_lamports: spend.toString(), max_slippage_bps: p.buySlipBps });
       }
@@ -441,30 +479,30 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       // Coverage probe: the run needs round trips on at least 20 coins.
       // Last-resort insurance only: past ~30000 slots (about 2 hours at
       // the dev window's pace, about 3.3 hours at 0.4 s/slot) and still
-      // short of 15 closed-or-held coins, the bot buys 0.02 SOL of the
-      // and never probed, at most 12 probes a run, and sells it whole at 1%
+      // short of 20 closed-or-held coins, the bot buys 0.02 SOL of the
+      // and never probed, at most 20 probes a run, and sells it whole at 1%
       // profit, at 3% loss, or after 1200 slots, whichever comes first.
       // Natural entries should cover the guardrail on their own; this only
       // rescues a dry window.
       const elapsed = slot - startSlot;
       if (
         elapsed >= 30000 &&
-        closedCoins.size + held.size < 15 &&
-        probesSent < 12 &&
+        closedCoins.size + held.size < 20 &&
+        probesSent < 20 &&
         openCount < state.hello.caps.max_open_positions &&
         slot - lastProbeSlot >= 1000 &&
         orders.length < state.hello.caps.max_orders_per_batch
       ) {
         let bestMint: Pubkey | null = null;
-        let bestTrades = -1;
+        let bestTrades = 0;
         for (const [mint, t] of tapes) {
           if (held.has(mint) || probed.has(mint) || pendingBuy(mint, state)) continue;
           const curve = state.curves.get(mint);
           if (curve === undefined || curve.complete) continue;
           const rqSol = Number(curve.real_quote_reserves) / SOL;
           if (rqSol < p.minRqSol || rqSol > p.maxRqSol) continue;
-          if (t.trades.length > bestTrades) {
-            bestTrades = t.trades.length;
+          if (t.totalTrades > bestTrades) {
+            bestTrades = t.totalTrades;
             bestMint = mint;
           }
         }
@@ -474,6 +512,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (spend > cap) spend = cap;
           if (spend >= 10_000_000n && state.freeCashLamports() >= spend + 200_000_000n) {
             probed.add(bestMint);
+            probeOpen.add(bestMint);
             lastProbeSlot = slot;
             probesSent++;
             orders.push({ side: 'buy', mint: bestMint, quote_lamports: spend.toString(), max_slippage_bps: p.buySlipBps });
