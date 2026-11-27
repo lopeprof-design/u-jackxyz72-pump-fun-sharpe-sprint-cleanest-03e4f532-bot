@@ -48,10 +48,9 @@
 //     tokens still held); nothing is held longer than 15000 slots. Sells go
 //     out with wide slippage so exits land.
 //   - Coverage probe: the run needs round trips on at least 20 coins.
-//     Last-resort insurance only: late in a 6-hour window (after ~67000
-//     slots, about 4 hours) and still short of 15 closed-or-held coins, the
-//     bot buys 0.02 SOL of the most-traded curve it holds nothing in and has
-//     never probed, at most 12 probes a run, and sells it whole at 1%
+//     Last-resort insurance only: past ~30000 slots (about 2 hours at the
+//     dev window's pace, about 3.3 hours at 0.4 s/slot) and still short of
+//     15 closed-or-held coins, the bot buys 0.02 SOL of the most-traded
 //     profit, at 3% loss, or after 1200 slots, whichever comes first.
 //     Natural entries should cover the guardrail on their own; this only
 //     rescues a dry window.
@@ -440,16 +439,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
 
       // Coverage probe: the run needs round trips on at least 20 coins.
-      // Last-resort insurance only: late in a 6-hour window (after ~67000
-      // slots, about 4 hours) and still short of 15 closed-or-held coins,
-      // the bot buys 0.02 SOL of the most-traded curve it holds nothing in
+      // Last-resort insurance only: past ~30000 slots (about 2 hours at
+      // the dev window's pace, about 3.3 hours at 0.4 s/slot) and still
+      // short of 15 closed-or-held coins, the bot buys 0.02 SOL of the
       // and never probed, at most 12 probes a run, and sells it whole at 1%
       // profit, at 3% loss, or after 1200 slots, whichever comes first.
       // Natural entries should cover the guardrail on their own; this only
       // rescues a dry window.
       const elapsed = slot - startSlot;
       if (
-        elapsed >= 67000 &&
+        elapsed >= 30000 &&
         closedCoins.size + held.size < 15 &&
         probesSent < 12 &&
         openCount < state.hello.caps.max_open_positions &&
